@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from pathlib import Path
 from typing import Any, Sequence
@@ -9,7 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .models import SessionChoice, SessionDocument, TimelineEvent
+from .models import ContentBlock, SessionChoice, SessionDocument, TimelineEvent
 from .resolver import load_session_document
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -78,7 +79,6 @@ def create_app(
     templates = Jinja2Templates(directory=TEMPLATES_DIR)
     templates.env.filters["tojson_pretty"] = _tojson_pretty
     templates.env.filters["truncate_middle"] = _truncate_middle
-    templates.env.globals["merge_events"] = _merge_consecutive_assistant_events
     templates.env.globals["display_events"] = _build_display_events
     templates.env.globals["subagent_tool_map"] = _build_subagent_tool_map
 
@@ -94,6 +94,7 @@ def create_app(
     def index(request: Request) -> HTMLResponse:
         session_choices: list[SessionChoice] = request.app.state.session_choices
         selected_choice = _select_choice(session_choices, request.query_params.get("session"))
+        technical_mode = _is_technical_mode(request.query_params.get("technical"))
         selected_session, selected_error = _get_selected_session(request.app, selected_choice)
 
         load_errors = list(request.app.state.discovery_errors)
@@ -101,7 +102,9 @@ def create_app(
             load_errors.append(selected_error)
 
         sessions_for_filters = [selected_session] if selected_session else []
-        merged_selected_events = _build_display_events(selected_session) if selected_session else []
+        merged_selected_events = (
+            _build_display_events(selected_session, technical_mode=technical_mode) if selected_session else []
+        )
         context = {
             "request": request,
             "title": request.app.state.page_title,
@@ -114,6 +117,7 @@ def create_app(
             "load_errors": load_errors,
             "event_types": _collect_event_types(sessions_for_filters),
             "roles": _collect_roles(sessions_for_filters),
+            "technical_mode": technical_mode,
         }
         return request.app.state.templates.TemplateResponse(request, "index.html", context)
 
@@ -266,7 +270,7 @@ def _merge_consecutive_assistant_events(events: Sequence[TimelineEvent]) -> list
                 previous.raw = [previous.raw, event.raw]
             continue
 
-        cloned_raw = list(event.raw) if isinstance(event.raw, list) else event.raw
+        cloned_raw = deepcopy(event.raw)
         merged.append(
             TimelineEvent(
                 index=event.index,
@@ -276,7 +280,7 @@ def _merge_consecutive_assistant_events(events: Sequence[TimelineEvent]) -> list
                 role=event.role,
                 timestamp=event.timestamp,
                 summary=event.summary,
-                content_blocks=list(event.content_blocks),
+                content_blocks=_clone_content_blocks(event.content_blocks),
                 raw=cloned_raw,
                 parse_error=event.parse_error,
             )
@@ -293,22 +297,27 @@ def _can_merge_assistant_events(previous: TimelineEvent, current: TimelineEvent)
 def _is_assistant_chat_payload(event: TimelineEvent) -> bool:
     if event.parse_error or not event.content_blocks:
         return False
-    mergeable_types = {"text", "thinking", "tool_use", "tool_result"}
+    mergeable_types = {"text", "thinking", "tool_use", "tool_result", "meta"}
     return all(block.block_type in mergeable_types for block in event.content_blocks)
 
 
-def _build_display_events(session: SessionDocument) -> list[TimelineEvent]:
+def _build_display_events(session: SessionDocument, technical_mode: bool = False) -> list[TimelineEvent]:
+    events = _clone_timeline_events(session.events)
+    _normalize_special_events_to_claude(events)
     subagent_tool_ids = set(_build_subagent_parent_tool_map(session).keys())
-    if not subagent_tool_ids:
-        return _merge_consecutive_assistant_events(session.events)
+    events = _attach_tool_results_to_tool_calls(events, excluded_tool_ids=subagent_tool_ids)
+    if not technical_mode:
+        events = _filter_user_friendly_blocks(events)
 
     filtered_events: list[TimelineEvent] = []
-    for event in session.events:
+    for event in events:
         raw = event.raw
         if isinstance(raw, dict):
             parent_tool_id = raw.get("parentToolUseID")
             if isinstance(parent_tool_id, str) and parent_tool_id in subagent_tool_ids:
                 continue
+        if not event.content_blocks and not event.parse_error:
+            continue
         filtered_events.append(event)
 
     return _merge_consecutive_assistant_events(filtered_events)
@@ -414,3 +423,139 @@ def _clamp_text(text: str, *, limit: int = 3000) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3] + "..."
+
+
+def _clone_content_blocks(blocks: Sequence[ContentBlock]) -> list[ContentBlock]:
+    cloned: list[ContentBlock] = []
+    for block in blocks:
+        cloned.append(
+            ContentBlock(
+                block_type=block.block_type,
+                payload=deepcopy(block.payload),
+                text=block.text,
+                title=block.title,
+                origin=block.origin,
+                is_foldable=block.is_foldable,
+            )
+        )
+    return cloned
+
+
+def _clone_timeline_events(events: Sequence[TimelineEvent]) -> list[TimelineEvent]:
+    cloned_events: list[TimelineEvent] = []
+    for event in events:
+        cloned_events.append(
+            TimelineEvent(
+                index=event.index,
+                line_no=event.line_no,
+                source_path=event.source_path,
+                event_type=event.event_type,
+                role=event.role,
+                timestamp=event.timestamp,
+                summary=event.summary,
+                content_blocks=_clone_content_blocks(event.content_blocks),
+                raw=deepcopy(event.raw),
+                parse_error=event.parse_error,
+            )
+        )
+    return cloned_events
+
+
+def _attach_tool_results_to_tool_calls(
+    events: Sequence[TimelineEvent],
+    *,
+    excluded_tool_ids: set[str],
+) -> list[TimelineEvent]:
+    tool_call_blocks: dict[str, ContentBlock] = {}
+    for event in events:
+        for block in event.content_blocks:
+            if block.block_type != "tool_use" or not isinstance(block.payload, dict):
+                continue
+            tool_use_id = block.payload.get("id")
+            if isinstance(tool_use_id, str) and tool_use_id:
+                tool_call_blocks[tool_use_id] = block
+
+    for event in events:
+        remaining_blocks: list[ContentBlock] = []
+        for block in event.content_blocks:
+            if block.block_type != "tool_result" or not isinstance(block.payload, dict):
+                remaining_blocks.append(block)
+                continue
+
+            related_tool_use_id = block.payload.get("tool_use_id")
+            if not isinstance(related_tool_use_id, str) or not related_tool_use_id:
+                remaining_blocks.append(block)
+                continue
+
+            if related_tool_use_id in excluded_tool_ids:
+                continue
+
+            target_tool_call = tool_call_blocks.get(related_tool_use_id)
+            if target_tool_call is None or not isinstance(target_tool_call.payload, dict):
+                remaining_blocks.append(block)
+                continue
+
+            attached_results = target_tool_call.payload.setdefault("attached_results", [])
+            if isinstance(attached_results, list):
+                rendered_result = block.text if isinstance(block.text, str) and block.text else _tojson_pretty(block.payload)
+                attached_results.append(rendered_result)
+            continue
+
+        event.content_blocks = remaining_blocks
+
+    return list(events)
+
+
+def _normalize_special_events_to_claude(events: Sequence[TimelineEvent]) -> None:
+    for event in events:
+        normalized_role = (event.role or "").strip().lower()
+        normalized_type = (event.event_type or "").strip().lower()
+        if normalized_role in {"external", "summary"} or normalized_type in {
+            "summary",
+            "file-history-snapshot",
+        }:
+            event.role = "assistant"
+            if normalized_type == "file-history-snapshot":
+                snapshot_text = "File history snapshot"
+                event.content_blocks = [
+                    ContentBlock(
+                        block_type="text",
+                        payload={"text": snapshot_text},
+                        text=snapshot_text,
+                        title="text",
+                        origin="record",
+                        is_foldable=False,
+                    )
+                ]
+                continue
+
+            for block in event.content_blocks:
+                if block.block_type in {"meta", "raw", "unknown"} and isinstance(block.text, str) and block.text:
+                    block.block_type = "text"
+                    block.title = "text"
+                    block.is_foldable = False
+
+
+def _filter_user_friendly_blocks(events: Sequence[TimelineEvent]) -> list[TimelineEvent]:
+    filtered_events: list[TimelineEvent] = []
+    for event in events:
+        remaining_blocks: list[ContentBlock] = []
+        for block in event.content_blocks:
+            if block.block_type == "tool_use":
+                remaining_blocks.append(block)
+                continue
+            if block.block_type == "thinking":
+                remaining_blocks.append(block)
+                continue
+            if block.block_type == "text" and event.role in {"assistant", "user"}:
+                remaining_blocks.append(block)
+                continue
+        event.content_blocks = remaining_blocks
+        filtered_events.append(event)
+    return filtered_events
+
+
+def _is_technical_mode(value: str | None) -> bool:
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "on"}

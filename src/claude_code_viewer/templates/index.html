@@ -37,6 +37,7 @@
   {% elif block.block_type == "tool_use" %}
     {% set tool_use_id = block.payload.get("id") %}
     {% set subagent_call = subagent_map.get(tool_use_id) if tool_use_id else None %}
+    {% set attached_results = block.payload.get("attached_results", []) if block.payload else [] %}
     {% if subagent_call %}
       <details class="message-block foldable tool-block subagent-call-block">
         <summary>Sub-agent call</summary>
@@ -56,12 +57,18 @@
         <summary>Tool call: {{ block.payload.get("name", "unknown") }}</summary>
         <div class="tool-layout">
           <div>
-            <h5>Input</h5>
+            <h5>Request</h5>
             <pre>{{ block.payload.get("input") | tojson_pretty }}</pre>
           </div>
           <div>
-            <h5>Metadata</h5>
-            <pre>{{ block.payload | tojson_pretty }}</pre>
+            <h5>Output</h5>
+            {% if attached_results %}
+              {% for item in attached_results %}
+                <pre>{{ item }}</pre>
+              {% endfor %}
+            {% else %}
+              <pre>Waiting for tool result...</pre>
+            {% endif %}
           </div>
         </div>
       </details>
@@ -112,7 +119,7 @@
         {% else %}
           <p class="message-fallback">{{ event.summary }}</p>
         {% endif %}
-        {% if event.parse_error %}
+        {% if technical_mode and event.parse_error %}
           <pre class="error-block">{{ event.parse_error }}</pre>
         {% endif %}
       </div>
@@ -148,7 +155,7 @@
       <button type="button" data-action="collapse-tools">Collapse tool blocks</button>
     </div>
 
-    {% set merged_events = display_events(session) %}
+    {% set merged_events = display_events(session, technical_mode) %}
     {% set subagent_map = subagent_tool_map(session) %}
     <section class="chat-thread">
       {% for event in merged_events %}
@@ -183,6 +190,22 @@
       <span><strong>{{ conversation_count }}</strong> conversations</span>
       <span><strong>{{ selected_event_count }}</strong> messages shown</span>
       <span><strong>{{ selected_tool_calls }}</strong> tool calls</span>
+      <div class="mode-toggle">
+        <span>Technical Mode</span>
+        {% if selected_choice %}
+          {% if technical_mode %}
+            <a class="mode-toggle-link is-on" href="/?session={{ selected_choice.key }}">On</a>
+          {% else %}
+            <a class="mode-toggle-link" href="/?session={{ selected_choice.key }}&technical=1">Off</a>
+          {% endif %}
+        {% else %}
+          {% if technical_mode %}
+            <a class="mode-toggle-link is-on" href="/">On</a>
+          {% else %}
+            <a class="mode-toggle-link" href="/?technical=1">Off</a>
+          {% endif %}
+        {% endif %}
+      </div>
     </div>
   </header>
 
@@ -203,7 +226,7 @@
           {% for choice in session_choices %}
             <a
               class="conversation-item {% if selected_choice and selected_choice.key == choice.key %}is-active{% endif %}"
-              href="/?session={{ choice.key }}"
+              href="/?session={{ choice.key }}{% if technical_mode %}&technical=1{% endif %}"
               title="{{ choice.path }}"
             >
               <span class="conversation-title">{{ choice.label }}</span>

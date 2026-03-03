@@ -110,6 +110,35 @@ h1 {
   font-size: 0.9rem;
 }
 
+.mode-toggle {
+  margin-top: 0.15rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+.mode-toggle-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.7rem;
+  padding: 0.1rem 0.55rem;
+  border-radius: 999px;
+  text-decoration: none;
+  border: 1px solid rgba(64, 95, 123, 0.35);
+  color: #3d546b;
+  background: #fff;
+  font-weight: 700;
+  font-size: 0.8rem;
+}
+
+.mode-toggle-link.is-on {
+  background: #dff6ec;
+  border-color: rgba(17, 129, 117, 0.5);
+  color: #0d6f64;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: minmax(250px, 310px) minmax(0, 1fr);

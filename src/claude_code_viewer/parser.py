@@ -370,7 +370,7 @@ def _render_tool_result_content(content: Any) -> str:
 
 
 def _infer_plain_summary(record: dict[str, Any]) -> str | None:
-    fields = ["summary", "firstPrompt", "slug", "requestId", "messageId"]
+    fields = ["summary"]
     for field_name in fields:
         value = record.get(field_name)
         if isinstance(value, str) and value.strip():
