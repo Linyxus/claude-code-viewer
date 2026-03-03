@@ -1,0 +1,233 @@
+{% extends "base.html" %}
+
+{% macro speaker_name(role) -%}
+  {% if role == "assistant" %}
+    Claude
+  {% elif role == "user" %}
+    You
+  {% elif role == "system" %}
+    System
+  {% else %}
+    {{ role | replace("_", " ") | title }}
+  {% endif %}
+{%- endmacro %}
+
+{% macro avatar_text(role) -%}
+  {% if role == "assistant" %}
+    C
+  {% elif role == "user" %}
+    Y
+  {% elif role == "system" %}
+    S
+  {% else %}
+    {{ (role[:1] if role else "?") | upper }}
+  {% endif %}
+{%- endmacro %}
+
+{% macro render_block(block, subagent_map) -%}
+  {% if block.block_type == "text" %}
+    <section class="message-block message-text-block">
+      <div class="message-text">{{ block.text }}</div>
+    </section>
+  {% elif block.block_type == "thinking" %}
+    <details class="message-block foldable thought-block">
+      <summary>Thought process</summary>
+      <pre>{{ block.text }}</pre>
+    </details>
+  {% elif block.block_type == "tool_use" %}
+    {% set tool_use_id = block.payload.get("id") %}
+    {% set subagent_call = subagent_map.get(tool_use_id) if tool_use_id else None %}
+    {% if subagent_call %}
+      <details class="message-block foldable tool-block subagent-call-block">
+        <summary>Sub-agent call</summary>
+        <div class="subagent-simple-layout">
+          <div>
+            <h5>Request</h5>
+            <pre>{{ subagent_call.request }}</pre>
+          </div>
+          <div>
+            <h5>Output</h5>
+            <pre>{{ subagent_call.output }}</pre>
+          </div>
+        </div>
+      </details>
+    {% else %}
+      <details class="message-block foldable tool-block">
+        <summary>Tool call: {{ block.payload.get("name", "unknown") }}</summary>
+        <div class="tool-layout">
+          <div>
+            <h5>Input</h5>
+            <pre>{{ block.payload.get("input") | tojson_pretty }}</pre>
+          </div>
+          <div>
+            <h5>Metadata</h5>
+            <pre>{{ block.payload | tojson_pretty }}</pre>
+          </div>
+        </div>
+      </details>
+    {% endif %}
+  {% elif block.block_type == "tool_result" %}
+    {% set related_tool_id = block.payload.get("tool_use_id") if block.payload else None %}
+    {% if not (related_tool_id and related_tool_id in subagent_map) %}
+      <details class="message-block foldable tool-block result-block">
+        <summary>{{ block.title or "Tool result" }}</summary>
+        {% if block.text %}
+          <pre>{{ block.text }}</pre>
+        {% else %}
+          <pre>{{ block.payload | tojson_pretty }}</pre>
+        {% endif %}
+      </details>
+    {% endif %}
+  {% else %}
+    <details class="message-block foldable">
+      <summary>{{ block.title or block.block_type }}</summary>
+      {% if block.text %}
+        <div class="message-text">{{ block.text }}</div>
+      {% endif %}
+      <pre>{{ block.payload | tojson_pretty }}</pre>
+    </details>
+  {% endif %}
+{%- endmacro %}
+
+{% macro render_event(event, subagent_map) -%}
+  {% set role_slug = event.role | lower | replace(" ", "-") | replace("_", "-") %}
+  <article class="chat-message role-{{ role_slug }}">
+    <div class="message-avatar" aria-hidden="true">{{ avatar_text(event.role) }}</div>
+    <div class="message-shell">
+      <header class="message-head">
+        <span class="speaker">{{ speaker_name(event.role) }}</span>
+        <span class="role-chip">{{ event.role }}</span>
+        {% if event.timestamp %}
+          <time>{{ event.timestamp }}</time>
+        {% endif %}
+      </header>
+
+      <div class="message-bubble">
+        {% if event.content_blocks %}
+          <div class="message-blocks">
+            {% for block in event.content_blocks %}
+              {{ render_block(block, subagent_map) }}
+            {% endfor %}
+          </div>
+        {% else %}
+          <p class="message-fallback">{{ event.summary }}</p>
+        {% endif %}
+        {% if event.parse_error %}
+          <pre class="error-block">{{ event.parse_error }}</pre>
+        {% endif %}
+      </div>
+    </div>
+  </article>
+{%- endmacro %}
+
+{% macro render_session(session, nested=False) -%}
+  <section class="session-card {% if nested %}nested-session{% endif %}">
+    <header class="session-header">
+      <div>
+        <h2>{{ session.title }}</h2>
+        <p class="meta-path" title="{{ session.source_path }}">{{ session.source_path | truncate_middle }}</p>
+      </div>
+      <div class="stat-grid">
+        <span><strong>{{ session.stats.event_count }}</strong> messages</span>
+        <span><strong>{{ session.stats.tool_call_count }}</strong> tool calls</span>
+        <span><strong>{{ session.stats.tool_result_count }}</strong> tool results</span>
+      </div>
+    </header>
+
+    {% if session.load_errors %}
+      <section class="warnings">
+        <h4>Load warnings</h4>
+        {% for error in session.load_errors %}
+          <p>{{ error }}</p>
+        {% endfor %}
+      </section>
+    {% endif %}
+
+    <div class="chat-toolbar">
+      <button type="button" data-action="expand-tools">Expand tool blocks</button>
+      <button type="button" data-action="collapse-tools">Collapse tool blocks</button>
+    </div>
+
+    {% set merged_events = display_events(session) %}
+    {% set subagent_map = subagent_tool_map(session) %}
+    <section class="chat-thread">
+      {% for event in merged_events %}
+        {{ render_event(event, subagent_map) }}
+      {% endfor %}
+    </section>
+
+    {% if session.tool_artifacts %}
+      <section class="artifacts">
+        <h3>Attached Tool Result Files</h3>
+        {% for artifact in session.tool_artifacts %}
+          <details class="artifact-item">
+            <summary>{{ artifact.artifact_id }}</summary>
+            <p class="meta-path" title="{{ artifact.path }}">{{ artifact.path | truncate_middle }}</p>
+            <pre>{{ artifact.content }}</pre>
+          </details>
+        {% endfor %}
+      </section>
+    {% endif %}
+
+  </section>
+{%- endmacro %}
+
+{% block body %}
+  <header class="hero">
+    <div>
+      <p class="eyebrow">Claude Code Viewer</p>
+      <h1>{{ title }}</h1>
+      <p class="hero-copy">A conversational reading view for Claude Code sessions.</p>
+    </div>
+    <div class="hero-stats">
+      <span><strong>{{ conversation_count }}</strong> conversations</span>
+      <span><strong>{{ selected_event_count }}</strong> messages shown</span>
+      <span><strong>{{ selected_tool_calls }}</strong> tool calls</span>
+    </div>
+  </header>
+
+  {% if load_errors %}
+    <section class="warnings">
+      <h3>Load errors</h3>
+      {% for error in load_errors %}
+        <p>{{ error }}</p>
+      {% endfor %}
+    </section>
+  {% endif %}
+
+  <section class="workspace">
+    <aside class="conversation-list">
+      <h3>Conversations</h3>
+      {% if session_choices %}
+        <div class="conversation-items">
+          {% for choice in session_choices %}
+            <a
+              class="conversation-item {% if selected_choice and selected_choice.key == choice.key %}is-active{% endif %}"
+              href="/?session={{ choice.key }}"
+              title="{{ choice.path }}"
+            >
+              <span class="conversation-title">{{ choice.label }}</span>
+              {% if choice.summary %}
+                <span class="conversation-summary">{{ choice.summary }}</span>
+              {% endif %}
+              <span class="conversation-source">{{ choice.source_label }}</span>
+            </a>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="empty-state">No conversations discovered from the provided inputs.</p>
+      {% endif %}
+    </aside>
+
+    <div class="session-stack">
+      {% if selected_session %}
+        {{ render_session(selected_session) }}
+      {% else %}
+        <section class="session-card">
+          <h2>No session selected</h2>
+          <p class="empty-state">Add JSONL files or a directory with top-level session JSONL files.</p>
+        </section>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}
